@@ -1,4 +1,4 @@
-name: Astral | Processar IPA
+name: Astral | Teste de transferência
 on:
   workflow_dispatch:
     inputs:
@@ -12,9 +12,9 @@ permissions:
   contents: read
 jobs:
   process:
-    if: github.ref == 'refs/heads/main' && github.run_attempt == 1
-    runs-on: macos-latest
-    timeout-minutes: 95
+    if: github.ref == 'refs/heads/test/astral-r2-roundtrip' && github.run_attempt == 1
+    runs-on: ubuntu-latest
+    timeout-minutes: 5
     steps:
     - uses: actions/setup-python@v5
       with:
@@ -65,66 +65,8 @@ jobs:
         except Exception as exc:
             sys.exit('Transferência R2 falhou: ' + type(exc).__name__)
         PY
-    - name: Selecionar versão e baixar DEB oficial
-      id: release
-      env:
-        GH_TOKEN: ${{ github.token }}
-        VERSION: ${{ inputs.version }}
-      run: |
-        set -euo pipefail
-        repo=astral-app/astral
-        v="${VERSION#v}"
-        [[ "$v" =~ ^[0-9]+\.[0-9]+\.[0-9]+(-[a-zA-Z0-9.-]+)?$ ]] || exit 1
-        name="astral-$v.deb"
-        expected=$(gh api "repos/$repo/releases/tags/v$v" --jq ".assets[] | select(.name == \"$name\") | .digest")
-        gh release download "v$v" --repo "$repo" --pattern "$name" --output astral.deb
-        actual=$(shasum -a 256 astral.deb | awk '{print $1}')
-        [[ "$expected" == "sha256:$actual" ]] || { echo "::error::SHA-256 do DEB ausente ou divergente"; exit 1; }
-        echo "version=$v" >> "$GITHUB_OUTPUT"
-    - name: Obter código da mesma tag
-      uses: actions/checkout@v5
-      with:
-        repository: astral-app/astral
-        ref: v${{ steps.release.outputs.version }}
-        submodules: recursive
-        fetch-depth: 0
-        path: source
-        persist-credentials: false
-    - name: Preparar Rust e SDK do iOS
-      id: rust
-      working-directory: source
-      run: |
-        echo "toolchain=$( (rustc -vV && xcodebuild -version) | shasum -a 256 | cut -c1-16)" >> "$GITHUB_OUTPUT"
-        xcrun --sdk iphoneos --show-sdk-path
-        rustup target add aarch64-apple-ios
-    - name: Restaurar cargo-auditable
-      id: auditable
-      uses: actions/cache@v4
-      with:
-        path: ~/.cargo/bin/cargo-auditable
-        key: auditable-v1-${{ runner.arch }}-${{ steps.rust.outputs.toolchain }}
-    - name: Instalar cargo-auditable
-      if: steps.auditable.outputs.cache-hit != 'true'
-      working-directory: source
-      run: cargo install cargo-auditable --locked
-    - name: Cache de dependências públicas e compilação do astral-tools
-      uses: actions/cache@v4
-      with:
-        path: |
-          ~/.cargo/registry/cache
-          ~/.cargo/registry/index
-          ~/.cargo/git/db
-          source/target/debug/deps
-          source/target/debug/build
-          source/target/debug/.fingerprint
-        key: rust-v1-${{ runner.arch }}-${{ steps.rust.outputs.toolchain }}-${{ hashFiles('source/Cargo.lock', 'source/**/Cargo.toml') }}
-        restore-keys: |
-          rust-v1-${{ runner.arch }}-${{ steps.rust.outputs.toolchain }}-
-    - name: Injetar Astral e gerar IPA completo
-      working-directory: source
-      run: |
-        cargo run -p astral-tools -- build-ipa --ipa "$GITHUB_WORKSPACE/input.ipa" \
-          --deb "$GITHUB_WORKSPACE/astral.deb" --output "$GITHUB_WORKSPACE/astral.ipa"
+    - name: Inverter amostra sintética
+      run: python -c "from pathlib import Path; Path('astral.ipa').write_bytes(Path('input.ipa').read_bytes()[::-1])"
     - name: Devolver resultado e SHA-256
       env:
         TICKET: ${{ inputs.ticket }}
