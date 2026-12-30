@@ -107,6 +107,28 @@ jobs:
       if: steps.auditable.outputs.cache-hit != 'true'
       working-directory: source
       run: cargo install cargo-auditable --locked
+    - name: Identificar dependências e perfis do Cargo
+      id: fingerprint
+      working-directory: source
+      run: |
+        # Só a chave é normalizada. O Cargo usa o código e os manifestos intactos.
+        python - <<'PY' >> "$GITHUB_OUTPUT"
+        import hashlib, json, tomllib
+        from pathlib import Path
+        
+        def read(path):
+            return tomllib.loads(Path(path).read_text(encoding="utf-8"))
+        
+        lock = read("Cargo.lock")
+        for package in lock["package"]:
+            if "source" not in package and package["name"].startswith("astral-"):
+                package.pop("version", None)
+        manifest = read("Cargo.toml")
+        inputs = [lock, manifest.get("profile"), manifest.get("patch"),
+                  manifest.get("workspace", {}).get("dependencies")]
+        key = json.dumps(inputs, sort_keys=True, separators=(",", ":")).encode()
+        print("deps=" + hashlib.sha256(key).hexdigest())
+        PY
     - name: Cache de dependências públicas e compilação do astral-tools
       uses: actions/cache@v4
       with:
@@ -117,8 +139,9 @@ jobs:
           source/target/debug/deps
           source/target/debug/build
           source/target/debug/.fingerprint
-        key: rust-v1-${{ runner.arch }}-${{ steps.rust.outputs.toolchain }}-${{ hashFiles('source/Cargo.lock', 'source/**/Cargo.toml') }}
+        key: rust-v1-${{ runner.arch }}-${{ steps.rust.outputs.toolchain }}-deps-${{ steps.fingerprint.outputs.deps }}
         restore-keys: |
+          rust-v1-${{ runner.arch }}-${{ steps.rust.outputs.toolchain }}-deps-
           rust-v1-${{ runner.arch }}-${{ steps.rust.outputs.toolchain }}-
     - name: Injetar Astral e gerar IPA completo
       working-directory: source
