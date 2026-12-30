@@ -1,351 +1,75 @@
-name: Discord Astral | Injector
-'on':
-  push:
-    branches: [main]
-    paths: ['.github/workflows/astral-telegram-direto.yml']
+name: Astral | Processar IPA
+on:
   workflow_dispatch:
     inputs:
-      source_id:
+      version:
         type: string
-        default: ''
-      telegram_message_id:
+        required: true
+      ticket:
         type: string
-        default: ''
-      test_only:
-        description: Testar somente o cache, sem acessar o Core ou Telegram
-        type: boolean
-        default: true
+        required: true
 permissions:
   contents: read
 jobs:
-  cache-test:
-    if: github.event_name == 'push' || inputs.test_only
-    runs-on: ubuntu-latest
-    timeout-minutes: 5
-    steps:
-    - name: Criar amostra
-      run: echo "$GITHUB_SHA" > cache-check.txt
-    - uses: actions/cache/save@v4
-      with:
-        path: cache-check.txt
-        key: check-${{ github.run_id }}-${{ github.run_attempt }}
-    - run: rm cache-check.txt
-    - uses: actions/cache/restore@v4
-      with:
-        path: cache-check.txt
-        key: check-${{ github.run_id }}-${{ github.run_attempt }}
-        fail-on-cache-miss: true
-    - name: Conferir conteúdo restaurado
-      run: test "$(cat cache-check.txt)" = "$GITHUB_SHA"
-  ipa:
-    if: github.event_name == 'workflow_dispatch' && !inputs.test_only && github.ref == 'refs/heads/main'
+  process:
+    if: github.ref == 'refs/heads/main' && github.run_attempt == 1
     runs-on: macos-latest
-    timeout-minutes: 120
+    timeout-minutes: 95
     steps:
-    - name: Checkout private core
-      uses: actions/checkout@v5
-      with:
-        repository: Lucas25Pedrosa/Bot-Injector-Core
-        ref: main
-        token: ${{ secrets.CORE_REPO_TOKEN }}
-        sparse-checkout-cone-mode: false
-        sparse-checkout: |
-          /telegram_download.py
-          /telegram_parallel.py
-          /telegram_send.py
-          /feather_package_transport.py
-          /config/addons.json
-        path: private-core
-        persist-credentials: false
-    - name: Checkout shared config
-      uses: actions/checkout@v5
-      with:
-        repository: Lucas25Pedrosa/ipa-shared-config-core
-        token: ${{ secrets.SHARED_CONFIG_TOKEN }}
-        path: shared-config
-        persist-credentials: false
-    - name: Configurar Python
-      uses: actions/setup-python@v5
+    - uses: actions/setup-python@v5
       with:
         python-version: '3.12'
-    - name: Preparar scripts do Injector
-      run: |
-        cp private-core/{telegram_download,telegram_parallel,telegram_send,feather_package_transport}.py .
-        python -m pip install 'telethon>=1.36,<2' cryptg
-    - name: Download latest IPA from Telegram
+    - run: python -m pip install 'cryptography>=44,<51'
+    - name: Receber original e conferir SHA-256
       env:
-        TELEGRAM_API_ID: ${{ secrets.TELEGRAM_API_ID }}
-        TELEGRAM_API_HASH: ${{ secrets.TELEGRAM_API_HASH }}
-        TELEGRAM_SESSION: ${{ secrets.TELEGRAM_SESSION }}
-        TELEGRAM_CHANNEL_ID: ${{ secrets.TELEGRAM_CHANNEL_ID }}
-        TELEGRAM_BOT_TOKEN: ${{ secrets.TELEGRAM_BOT_TOKEN }}
-        TELEGRAM_BOT_CHAT_ID: ${{ secrets.TELEGRAM_BOT_CHAT_ID }}
-        INJECTOR_SOURCE_ID: ${{ inputs.source_id }}
-        INJECTOR_START_MESSAGE_ID: ${{ inputs.telegram_message_id }}
-        INJECTOR_CALLBACK_URL: ${{ secrets.INJECTOR_CALLBACK_URL }}
-        CUSTOM_EMOJIS_FILE: shared-config/custom_emojis.json
-        INJECTOR_EMOJIS_FILE: shared-config/injector_r2_emojis.json
-        TELEGRAM_PROGRESS_STATE_FILE: .telegram-progress.json
+        TICKET: ${{ inputs.ticket }}
+        TRANSFER_KEY: ${{ secrets.ASTRAL_TRANSFER_KEY }}
+        VERSION: ${{ inputs.version }}
       run: |
-        python telegram_download.py
-    - name: Validar IPA de entrada
-      run: |
-        cat > validar.py <<'PY'
-        import plistlib, re, subprocess, sys, tempfile, zipfile
+        python - get <<'PY'
+        import hashlib, json, os, sys, shutil
         from pathlib import Path
+        from urllib.request import Request, urlopen
+        from cryptography.fernet import Fernet
 
-        def inspect(path, final):
-            with zipfile.ZipFile(path) as z:
-                names = set(z.namelist())
-                if len(names) != len(z.infolist()) or sum(i.file_size for i in z.infolist()) > 4*1024**3:
-                    raise SystemExit('ZIP ambíguo ou excessivo')
-                if z.testzip():
-                    raise SystemExit('Erro de CRC')
-                plist, = [p for p in names if re.fullmatch(r'Payload/[^/]+\.app/Info\.plist',p)]
-                root = plist[:-10]
-                info = plistlib.loads(z.read(plist))
-                if info['CFBundleIdentifier'] != 'com.hammerandchisel.discord':
-                    raise SystemExit('O IPA não é do Discord')
-                exe = info['CFBundleExecutable']
-                if '/' in exe or not z.getinfo(root+exe).file_size:
-                    raise SystemExit('Executável inválido')
-                libs = [n for n in names if n.startswith(root) and n.endswith('/astral.dylib')]
-                if not final and libs:
-                    raise SystemExit('O IPA de entrada já contém Astral')
-                if final:
-                    if len(libs)!=1 or not z.getinfo(libs[0]).file_size:
-                        raise SystemExit('Biblioteca Astral ausente ou duplicada')
-                    with tempfile.TemporaryDirectory() as d:
-                        binary = Path(d)/'Discord'
-                        binary.write_bytes(z.read(root+exe))
-                        linked = subprocess.check_output(['xcrun','otool','-L',str(binary)],text=True)
-                        if not re.search(r'/astral\.dylib\s+\(',linked):
-                            raise SystemExit('O executável não carrega astral.dylib')
+        def digest(path):
+            with open(path, 'rb') as f:
+                return hashlib.file_digest(f, 'sha256').hexdigest()
 
-        if __name__ == '__main__':
-            if sys.argv[1] == 'input':
-                inspect('input.ipa',False)
+        def transfer():
+            job = json.loads(Fernet(os.environ['TRANSFER_KEY']).decrypt(
+                os.environ['TICKET'].encode(), ttl=7200))
+            if job['version'] != os.environ['VERSION']:
+                raise ValueError()
+            for key in ('get', 'put', 'sum'):
+                print('::add-mask::' + job[key], flush=True)
+            if sys.argv[1] == 'get':
+                with urlopen(job['get'], timeout=180) as r, open('input.ipa','wb') as out:
+                    shutil.copyfileobj(r, out)
+                if digest('input.ipa') != job['sha']:
+                    raise ValueError()
             else:
-                inspect('astral.ipa',True)
-                print('Vínculo do Astral validado.')
+                def put(key, data, size):
+                    req = Request(job[key], data=data, method='PUT',
+                                  headers={'Content-Length': str(size)})
+                    with urlopen(req, timeout=300) as r:
+                        if r.status != 200:
+                            raise ValueError()
+                path = Path('astral.ipa')
+                with path.open('rb') as f:
+                    put('put', f, path.stat().st_size)
+                put('sum', digest(path).encode(), 64)
+
+        try:
+            transfer()
+        except Exception as exc:
+            sys.exit('Transferência R2 falhou: ' + type(exc).__name__)
         PY
-        python3 validar.py input
-    - name: Definir a versão mais recente do Astral
-      id: astral
-      env:
-        GH_TOKEN: ${{ github.token }}
-      run: |
-        set -euo pipefail
-        tag=$(gh release list --repo astral-app/astral --exclude-drafts --limit 1 --json tagName --jq '.[0].tagName')
-        test -n "$tag"
-        echo "version=${tag#v}" >> "$GITHUB_OUTPUT"
-    - name: Identificar Discord e selecionar o pacote Astral
-      id: prepare
-      env:
-        ASTRAL_VERSION: ${{ steps.astral.outputs.version }}
-      run: |
-        python <<'PY'
-        import json, os, plistlib, re, zipfile
-        from pathlib import Path
-        with zipfile.ZipFile('input.ipa') as z:
-            path, = [p for p in z.namelist() if re.fullmatch(r'Payload/[^/]+\.app/Info\.plist', p)]
-            info = plistlib.loads(z.read(path))
-        bundle = info['CFBundleIdentifier']
-        if bundle != 'com.hammerandchisel.discord':
-            raise SystemExit('Esperado Discord')
-        config = json.loads(Path('private-core/config/addons.json').read_text())
-        addon, = [a for a in config['apps'][bundle]['addons'] if a['name'] == 'Astral']
-        version = str(info['CFBundleShortVersionString'])
-        if not re.fullmatch(r'[0-9A-Za-z.+_-]{1,64}',version):
-            raise SystemExit('Versão de entrada inválida')
-        # A versão vem do empacotador homologado, sem reutilizar os arquivos antigos do Core.
-        with open(os.environ['GITHUB_OUTPUT'],'a') as out:
-            print('app_name=Discord', 'bundle_id='+bundle, 'version='+version,
-                  'addon_name='+addon['name'], 'addon_version='+os.environ['ASTRAL_VERSION'], sep='\n',file=out)
-        PY
-    - name: Preparar progresso - injeção
-      continue-on-error: true
-      env:
-        TELEGRAM_BOT_TOKEN: ${{ secrets.TELEGRAM_BOT_TOKEN }}
-        TELEGRAM_BOT_CHAT_ID: ${{ secrets.TELEGRAM_BOT_CHAT_ID }}
-        TELEGRAM_PROGRESS_STATE_FILE: .telegram-progress.json
-        INJECTOR_EMOJIS_FILE: shared-config/injector_r2_emojis.json
-        APP_NAME: ${{ steps.prepare.outputs.app_name }}
-        APP_VERSION: ${{ steps.prepare.outputs.version }}
-        ADDON_NAME: ${{ steps.prepare.outputs.addon_name }}
-        ADDON_VERSION: ${{ steps.prepare.outputs.addon_version }}
-      run: |
-        cat > .update_injection_progress.py <<'PY'
-        import html
-        import json
-        import os
-        import sys
-        import urllib.error
-        import urllib.request
-        from pathlib import Path
-        STATE = Path(
-            os.environ.get(
-                "TELEGRAM_PROGRESS_STATE_FILE",
-                ".telegram-progress.json",
-            )
-        )
-        CONFIG = Path(
-            os.environ.get(
-                "INJECTOR_EMOJIS_FILE",
-                "shared-config/injector_r2_emojis.json",
-            )
-        )
-        META = Path(".injection-progress-meta.json")
-        def load_json(path, default):
-            try:
-                loaded = json.loads(path.read_text(encoding="utf-8"))
-                return loaded if isinstance(loaded, dict) else default
-            except Exception:
-                return default
-        def tg_emoji(custom_id, fallback):
-            if not custom_id:
-                return html.escape(fallback)
-            return (
-                f'<tg-emoji emoji-id="{html.escape(str(custom_id), quote=True)}">'
-                f'{html.escape(fallback)}'
-                '</tg-emoji>'
-            )
-        def progress_bar(percent):
-            total_blocks = 20
-            filled = round(total_blocks * percent / 100)
-            filled = max(0, min(total_blocks, filled))
-            return "[" + "█" * filled + "░" * (total_blocks - filled) + "]"
-        def edit_message(token, chat_id, message_id, text, parse_mode=None):
-            payload = {
-                "chat_id": chat_id,
-                "message_id": message_id,
-                "text": text,
-                "disable_web_page_preview": True,
-            }
-            if parse_mode:
-                payload["parse_mode"] = parse_mode
-            request = urllib.request.Request(
-                f"https://api.telegram.org/bot{token}/editMessageText",
-                data=json.dumps(payload).encode("utf-8"),
-                headers={"Content-Type": "application/json"},
-                method="POST",
-            )
-            try:
-                with urllib.request.urlopen(request, timeout=20) as response:
-                    return 200 <= response.status < 300
-            except urllib.error.HTTPError as exc:
-                body = exc.read().decode("utf-8", errors="replace")
-                if "message is not modified" in body.lower():
-                    return True
-                raise
-        def main():
-            if len(sys.argv) != 2:
-                raise SystemExit("Uso: .update_injection_progress.py <percentual>")
-            try:
-                percent = float(sys.argv[1])
-            except ValueError:
-                raise SystemExit("Percentual inválido")
-            percent = max(0.0, min(100.0, percent))
-            state = load_json(STATE, {})
-            meta = load_json(META, {})
-            emojis = load_json(CONFIG, {})
-            message_id = int(state.get("message_id") or 0)
-            token = os.environ.get("TELEGRAM_BOT_TOKEN", "").strip()
-            chat_id = os.environ.get("TELEGRAM_BOT_CHAT_ID", "").strip()
-            if not message_id or not token or not chat_id:
-                print("ℹ️ Dados do Telegram incompletos; progresso ignorado.")
-                return
-            inject = emojis.get("inject", {})
-            inject_id = str(inject.get("custom_emoji_id") or "").strip()
-            inject_fallback = str(inject.get("fallback") or "💉")
-            app_emoji_id = str(
-                state.get("app_custom_emoji_id")
-                or meta.get("app_custom_emoji_id")
-                or ""
-            ).strip()
-            app_fallback = str(
-                state.get("app_fallback")
-                or meta.get("app_fallback")
-                or "📱"
-            )
-            app_name = str(meta.get("app_name") or state.get("app_name") or "Aplicativo")
-            app_version = str(meta.get("app_version") or state.get("app_version") or "")
-            addon_name = str(meta.get("addon_name") or "tweak")
-            addon_version = str(meta.get("addon_version") or "").strip()
-            tweak_label = addon_name
-            if addon_version and addon_version.lower() not in tweak_label.lower():
-                tweak_label = f"{tweak_label} {addon_version}"
-            bar = progress_bar(percent)
-            percent_text = f"{percent:.1f}%"
-            rich_text = (
-                f"{tg_emoji(inject_id, inject_fallback)} "
-                f"Injetando {html.escape(tweak_label)}\n\n"
-                f"{tg_emoji(app_emoji_id, app_fallback)} "
-                f"{html.escape(app_name)}"
-                + (f" {html.escape(app_version)}" if app_version else "")
-                + f"\n\n{bar} {percent_text}"
-            )
-            plain_text = (
-                f"{inject_fallback} Injetando {tweak_label}\n\n"
-                f"{app_fallback} {app_name}"
-                + (f" {app_version}" if app_version else "")
-                + f"\n\n{bar} {percent_text}"
-            )
-            try:
-                edit_message(
-                    token, chat_id, message_id, rich_text, "HTML"
-                )
-                print(f"✅ Progresso da injeção: {percent_text}")
-            except Exception as exc:
-                print(f"⚠️ Emoji animado não pôde ser usado: {exc}")
-                try:
-                    edit_message(token, chat_id, message_id, plain_text)
-                    print(f"✅ Progresso da injeção: {percent_text} (fallback)")
-                except Exception as fallback_exc:
-                    print(
-                        "⚠️ Não foi possível atualizar o progresso: "
-                        f"{fallback_exc}"
-                    )
-        if __name__ == "__main__":
-            main()
-        PY
-        python <<'PY'
-        import json
-        import os
-        from pathlib import Path
-        state_path = Path(
-            os.environ.get(
-                "TELEGRAM_PROGRESS_STATE_FILE",
-                ".telegram-progress.json",
-            )
-        )
-        state = {}
-        if state_path.is_file():
-            try:
-                loaded = json.loads(state_path.read_text(encoding="utf-8"))
-                if isinstance(loaded, dict):
-                    state = loaded
-            except Exception:
-                pass
-        payload = {
-            "app_name": os.environ.get("APP_NAME", "").strip(),
-            "app_version": os.environ.get("APP_VERSION", "").strip(),
-            "addon_name": os.environ.get("ADDON_NAME", "").strip(),
-            "addon_version": os.environ.get("ADDON_VERSION", "").strip(),
-            "app_custom_emoji_id": str(state.get("app_custom_emoji_id") or ""),
-            "app_fallback": str(state.get("app_fallback") or "📱"),
-        }
-        Path(".injection-progress-meta.json").write_text(
-            json.dumps(payload, ensure_ascii=False, indent=2) + "\n",
-            encoding="utf-8",
-        )
-        PY
-        python .update_injection_progress.py 0
     - name: Selecionar versão e baixar DEB oficial
       id: release
       env:
         GH_TOKEN: ${{ github.token }}
-        VERSION: ${{ steps.prepare.outputs.addon_version }}
+        VERSION: ${{ inputs.version }}
       run: |
         set -euo pipefail
         repo=astral-app/astral
@@ -366,13 +90,6 @@ jobs:
         fetch-depth: 0
         path: source
         persist-credentials: false
-    - name: Progresso da injeção - 20%
-      continue-on-error: true
-      env:
-        TELEGRAM_BOT_TOKEN: ${{ secrets.TELEGRAM_BOT_TOKEN }}
-        TELEGRAM_BOT_CHAT_ID: ${{ secrets.TELEGRAM_BOT_CHAT_ID }}
-      run: |
-        python .update_injection_progress.py 20
     - name: Preparar Rust e SDK do iOS
       id: rust
       working-directory: source
@@ -403,171 +120,56 @@ jobs:
         key: rust-v1-${{ runner.arch }}-${{ steps.rust.outputs.toolchain }}-${{ hashFiles('source/Cargo.lock', 'source/**/Cargo.toml') }}
         restore-keys: |
           rust-v1-${{ runner.arch }}-${{ steps.rust.outputs.toolchain }}-
-    - name: Progresso da injeção - 40%
-      continue-on-error: true
-      env:
-        TELEGRAM_BOT_TOKEN: ${{ secrets.TELEGRAM_BOT_TOKEN }}
-        TELEGRAM_BOT_CHAT_ID: ${{ secrets.TELEGRAM_BOT_CHAT_ID }}
-      run: |
-        python .update_injection_progress.py 40
     - name: Injetar Astral e gerar IPA completo
       working-directory: source
       run: |
         cargo run -p astral-tools -- build-ipa --ipa "$GITHUB_WORKSPACE/input.ipa" \
           --deb "$GITHUB_WORKSPACE/astral.deb" --output "$GITHUB_WORKSPACE/astral.ipa"
-    - name: Progresso da injeção - 60%
-      continue-on-error: true
+    - name: Devolver resultado e SHA-256
       env:
-        TELEGRAM_BOT_TOKEN: ${{ secrets.TELEGRAM_BOT_TOKEN }}
-        TELEGRAM_BOT_CHAT_ID: ${{ secrets.TELEGRAM_BOT_CHAT_ID }}
+        TICKET: ${{ inputs.ticket }}
+        TRANSFER_KEY: ${{ secrets.ASTRAL_TRANSFER_KEY }}
+        VERSION: ${{ inputs.version }}
       run: |
-        python .update_injection_progress.py 60
-    - name: Restaurar versão original do Discord no Info.plist principal
-      env:
-        DISCORD_VERSION: ${{ steps.prepare.outputs.version }}
-      run: |
-        python3 - <<'PY'
-        import os, plistlib, re, subprocess, tempfile, zipfile
+        python - put <<'PY'
+        import hashlib, json, os, sys, shutil
         from pathlib import Path
+        from urllib.request import Request, urlopen
+        from cryptography.fernet import Fernet
 
-        ipa = Path('astral.ipa').resolve()
-        version = os.environ['DISCORD_VERSION']
-        key = 'CFBundleShortVersionString'
-        if not version:
-            raise SystemExit('Versão original do Discord indisponível')
+        def digest(path):
+            with open(path, 'rb') as f:
+                return hashlib.file_digest(f, 'sha256').hexdigest()
 
-        def other_entries(z, main):
-            return [(i.filename, i.CRC, i.file_size, i.external_attr)
-                    for i in z.infolist() if i.filename != main]
+        def transfer():
+            job = json.loads(Fernet(os.environ['TRANSFER_KEY']).decrypt(
+                os.environ['TICKET'].encode(), ttl=7200))
+            if job['version'] != os.environ['VERSION']:
+                raise ValueError()
+            for key in ('get', 'put', 'sum'):
+                print('::add-mask::' + job[key], flush=True)
+            if sys.argv[1] == 'get':
+                with urlopen(job['get'], timeout=180) as r, open('input.ipa','wb') as out:
+                    shutil.copyfileobj(r, out)
+                if digest('input.ipa') != job['sha']:
+                    raise ValueError()
+            else:
+                def put(key, data, size):
+                    req = Request(job[key], data=data, method='PUT',
+                                  headers={'Content-Length': str(size)})
+                    with urlopen(req, timeout=300) as r:
+                        if r.status != 200:
+                            raise ValueError()
+                path = Path('astral.ipa')
+                with path.open('rb') as f:
+                    put('put', f, path.stat().st_size)
+                put('sum', digest(path).encode(), 64)
 
-        with zipfile.ZipFile(ipa) as z:
-            main, = [p for p in z.namelist() if re.fullmatch(r'Payload/[^/]+\.app/Info\.plist', p)]
-            raw = z.read(main)
-            info = plistlib.loads(raw)
-            if info.get('CFBundleIdentifier') != 'com.hammerandchisel.discord':
-                raise SystemExit('Bundle inesperado')
-            before = other_entries(z, main)
-            mode = (z.getinfo(main).external_attr >> 16) & 0o777
-
-        if info.get(key) != version:
-            info[key] = version
-            fmt = plistlib.FMT_BINARY if raw.startswith(b'bplist') else plistlib.FMT_XML
-            # O zip substitui apenas a entrada indicada, sem extrair os demais arquivos.
-            with tempfile.TemporaryDirectory() as folder:
-                dest = Path(folder) / main
-                dest.parent.mkdir(parents=True)
-                dest.write_bytes(plistlib.dumps(info, fmt=fmt, sort_keys=False))
-                dest.chmod(mode or 0o644)
-                subprocess.run(['/usr/bin/zip', '-q', str(ipa), main], cwd=folder, check=True)
-
-        with zipfile.ZipFile(ipa) as z:
-            if z.namelist().count(main) != 1 or plistlib.loads(z.read(main)) != info:
-                raise SystemExit('Falha ao conferir a versão e os campos do Info.plist')
-            if other_entries(z, main) != before:
-                raise SystemExit('Outras entradas do IPA foram alteradas')
-        print(f'Versão original do Discord confirmada: {version}')
+        try:
+            transfer()
+        except Exception as exc:
+            sys.exit('Transferência R2 falhou: ' + type(exc).__name__)
         PY
-    - name: Validar vínculo do Astral no IPA final
-      id: check
-      run: python3 validar.py output
-    - name: Progresso da injeção - 80%
-      continue-on-error: true
-      env:
-        TELEGRAM_BOT_TOKEN: ${{ secrets.TELEGRAM_BOT_TOKEN }}
-        TELEGRAM_BOT_CHAT_ID: ${{ secrets.TELEGRAM_BOT_CHAT_ID }}
-      run: |
-        python .update_injection_progress.py 80
-    - name: Preparar Final.ipa e metadados da versão usada
-      env:
-        VERSION: ${{ steps.release.outputs.version }}
-      run: |
-        mv astral.ipa Final.ipa
-        python <<'PY'
-        import os,json
-        from pathlib import Path
-        package = dict(name='Astral',version=os.environ['VERSION'])
-        data = dict(**package,type='package',tweaks=[package],files=[
-            dict(path='astral.deb',action='inject'),
-            dict(path='source/crates/devices/src/ipa.rs',action='build')])
-        Path('selected_addon.json').write_text(json.dumps(data))
-        PY
-    - name: Progresso da injeção - 100%
-      continue-on-error: true
-      env:
-        TELEGRAM_BOT_TOKEN: ${{ secrets.TELEGRAM_BOT_TOKEN }}
-        TELEGRAM_BOT_CHAT_ID: ${{ secrets.TELEGRAM_BOT_CHAT_ID }}
-      run: |
-        python .update_injection_progress.py 100
-    - name: Validate Feather package metadata
-      env:
-        BUNDLE_ID: ${{ steps.prepare.outputs.bundle_id }}
-        APP_VERSION: ${{ steps.prepare.outputs.version }}
-        ADDON_NAME: ${{ steps.prepare.outputs.addon_name }}
-      run: |
-        python <<'PY'
-        import feather_package_transport as transport
-        metadata = transport._load_package_metadata("Final.ipa")
-        if not metadata:
-            raise SystemExit(
-                "❌ Feather metadata não pôde ser gerado para o IPA final"
-            )
-        required = (
-            "bundle",
-            "appVersion",
-            "packageName",
-            "packageVersion",
-            "packageRevision",
-        )
-        missing = [
-            key
-            for key in required
-            if not str(metadata.get(key) or "").strip()
-        ]
-        if missing:
-            raise SystemExit(
-                "❌ Feather metadata incompleto: "
-                + ", ".join(missing)
-            )
-        print(
-            "🪶 Feather metadata validado: "
-            f"{metadata['packageName']} "
-            f"{metadata['packageVersion']} | "
-            f"rev {metadata['packageRevision'][:12]}"
-        )
-        PY
-    - name: Send final IPA to Telegram bot
-      env:
-        TELEGRAM_API_ID: ${{ secrets.TELEGRAM_API_ID }}
-        TELEGRAM_API_HASH: ${{ secrets.TELEGRAM_API_HASH }}
-        TELEGRAM_BOT_TOKEN: ${{ secrets.TELEGRAM_BOT_TOKEN }}
-        TELEGRAM_BOT_CHAT_ID: ${{ secrets.TELEGRAM_BOT_CHAT_ID }}
-        APP_NAME: ${{ steps.prepare.outputs.app_name }}
-        BUNDLE_ID: ${{ steps.prepare.outputs.bundle_id }}
-        APP_VERSION: ${{ steps.prepare.outputs.version }}
-        ADDON_NAME: ${{ steps.prepare.outputs.addon_name }}
-        ADDON_VERSION: ${{ steps.prepare.outputs.addon_version }}
-        CUSTOM_EMOJIS_FILE: shared-config/custom_emojis.json
-        INJECTOR_EMOJIS_FILE: shared-config/injector_r2_emojis.json
-        TELEGRAM_PROGRESS_STATE_FILE: .telegram-progress.json
-      run: |
-        python telegram_send.py
-    - name: Finalizar notificação do /iniciar
-      if: ${{ always() && inputs.telegram_message_id != '' }}
-      continue-on-error: true
-      env:
-        CALLBACK_URL: ${{ secrets.INJECTOR_CALLBACK_URL }}
-        TELEGRAM_MESSAGE_ID: ${{ inputs.telegram_message_id }}
-        TELEGRAM_BOT_TOKEN: ${{ secrets.TELEGRAM_BOT_TOKEN }}
-        JOB_STATUS: ${{ job.status }}
-      run: |
-        [[ -n "$CALLBACK_URL" ]] || exit 0
-        curl -fsS -X POST \
-          "${CALLBACK_URL}" \
-          -H "Content-Type: application/json" \
-          -H "X-Telegram-Bot-Token: ${TELEGRAM_BOT_TOKEN}" \
-          --data "{\"telegram_message_id\":\"${TELEGRAM_MESSAGE_ID}\",\"status\":\"${JOB_STATUS}\"}" \
-          >/dev/null
-
-    - name: Limpar arquivos temporários
+    - name: Limpar arquivos locais
       if: always()
-      run: rm -f ./*.ipa astral.deb bot_session.session*
+      run: rm -f input.ipa astral.ipa astral.deb
