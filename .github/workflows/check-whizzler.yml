@@ -1,0 +1,93 @@
+name: Validar Whizzler no macOS
+on:
+  push:
+    branches: [fix/whizzler-ios-088]
+    paths: ['.github/workflows/check-whizzler.yml']
+permissions:
+  contents: read
+jobs:
+  test:
+    runs-on: macos-latest
+    timeout-minutes: 45
+    strategy:
+      max-parallel: 1
+      fail-fast: true
+      matrix:
+        phase: [install, restore]
+    steps:
+    - uses: actions/checkout@v5
+      with:
+        repository: astral-app/astral
+        ref: v0.88.0
+        path: source
+        persist-credentials: false
+    - name: Preparar Rust e SDK do iOS
+      id: rust
+      working-directory: source
+      run: |
+        echo "toolchain=$( (rustc -vV && xcodebuild -version) | shasum -a 256 | cut -c1-16)" >> "$GITHUB_OUTPUT"
+        xcrun --sdk iphoneos --show-sdk-path
+        rustup target add aarch64-apple-ios
+    - name: Identificar kit Whizzler da tag
+      id: wz
+      working-directory: source
+      shell: bash
+      run: |
+        set -euo pipefail
+        recipe=.github/actions/whizzler
+        if [[ ! -f "$recipe/install.sh" && ! -f "$recipe/revision" ]]; then
+          echo "Tag sem instalador Whizzler"
+          exit 0
+        fi
+        test -s "$recipe/install.sh"
+        test -s "$recipe/revision"
+        rustup component add rustc-dev rust-src llvm-tools
+        digest=$(shasum -a 256 "$recipe/install.sh" "$recipe/revision" rust-toolchain.toml | shasum -a 256 | cut -d' ' -f1)
+        echo "key=whizzler-v1-$RUNNER_OS-$RUNNER_ARCH-${{ steps.rust.outputs.toolchain }}-$digest" >> "$GITHUB_OUTPUT"
+    - name: Restaurar kit Whizzler compatível
+      if: steps.wz.outputs.key != ''
+      id: kit
+      uses: actions/cache/restore@v4
+      with:
+        key: ${{ steps.wz.outputs.key }}
+        path: |
+          ~/.whizzler/bin
+          ~/.whizzler/backend
+    - name: Instalar e validar o Whizzler
+      id: verify_wz
+      if: steps.wz.outputs.key != ''
+      working-directory: source
+      shell: bash
+      env:
+        HIT: ${{ steps.kit.outputs.cache-hit }}
+      run: |
+        set -euo pipefail
+        export WHIZZLER_HOME="$HOME/.whizzler"
+        export PATH="$WHIZZLER_HOME/bin:$PATH"
+        if [[ "$HIT" != true ]] || ! whizzler checkup; then
+          work=$(mktemp -d "$RUNNER_TEMP/whizzler-source-XXXXXX")
+          trap 'rm -rf "${work:?}"' EXIT
+          WHIZZLER_SOURCE="$work" sh .github/actions/whizzler/install.sh
+          whizzler checkup
+          echo "built=true" >> "$GITHUB_OUTPUT"
+        fi
+        echo "$WHIZZLER_HOME/bin" >> "$GITHUB_PATH"
+        echo "WHIZZLER_HOME=$WHIZZLER_HOME" >> "$GITHUB_ENV"
+    - name: Salvar kit validado antes da compilação do app
+      if: steps.verify_wz.outputs.built == 'true' && steps.kit.outputs.cache-hit != 'true'
+      continue-on-error: true
+      uses: actions/cache/save@v4
+      with:
+        key: ${{ steps.wz.outputs.key }}
+        path: |
+          ~/.whizzler/bin
+          ~/.whizzler/backend
+    - name: Verificar PATH e origem do kit
+      working-directory: source
+      run: |
+        command -v whizzler
+        whizzler checkup
+        if [[ "${{ matrix.phase }}" == restore ]]; then
+          test "${{ steps.kit.outputs.cache-hit }}" = true
+          test "${{ steps.verify_wz.outputs.built }}" != true
+        fi
