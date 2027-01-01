@@ -90,13 +90,82 @@ jobs:
         fetch-depth: 0
         path: source
         persist-credentials: false
-    - name: Preparar Rust e SDK do iOS
+    - name: Identificar Rust fixado pela tag antes de iniciar o rustup
+      id: sdk
+      working-directory: source
+      shell: bash
+      run: |
+        set -euo pipefail
+        python - <<'PY' >> "$GITHUB_OUTPUT"
+        import hashlib, platform, re, subprocess, tomllib
+        from pathlib import Path
+        config = Path("rust-toolchain.toml")
+        if not config.is_file():
+            raise SystemExit(0)
+        data = config.read_bytes()
+        channel = tomllib.loads(data.decode())["toolchain"].get("channel", "")
+        # Canais móveis ficam a cargo do rustup, sem congelar uma versão antiga.
+        if not re.fullmatch(r"(?:(?:nightly|beta)-[0-9]{4}-[0-9]{2}-[0-9]{2}|[0-9]+\.[0-9]+\.[0-9]+)", channel):
+            raise SystemExit(0)
+        arch = {"arm64": "aarch64", "x86_64": "x86_64"}[platform.machine()]
+        name = f"{channel}-{arch}-apple-darwin"
+        xcode = subprocess.check_output(["xcodebuild", "-version"])
+        wz = Path(".github/actions/whizzler/install.sh").is_file()
+        fingerprint = hashlib.sha256(data + xcode + bytes([wz])).hexdigest()
+        print(f"name={name}")
+        print(f"key=rust-sdk-v1-{name}-{fingerprint}")
+        PY
+    - name: Restaurar apenas a distribuição Rust correspondente
+      id: sdk_cache
+      if: steps.sdk.outputs.key != ''
+      uses: actions/cache/restore@v4
+      continue-on-error: true
+      with:
+        key: ${{ steps.sdk.outputs.key }}
+        path: |
+          ~/.rustup/toolchains/${{ steps.sdk.outputs.name }}
+          ~/.rustup/update-hashes/${{ steps.sdk.outputs.name }}
+    - name: Preparar e conferir Rust e SDK do iOS
       id: rust
       working-directory: source
+      shell: bash
+      env:
+        EXPECTED: ${{ steps.sdk.outputs.name }}
+        HIT: ${{ steps.sdk_cache.outputs.cache-hit }}
       run: |
-        echo "toolchain=$( (rustc -vV && xcodebuild -version) | shasum -a 256 | cut -c1-16)" >> "$GITHUB_OUTPUT"
+        set -euo pipefail
         xcrun --sdk iphoneos --show-sdk-path
-        rustup target add aarch64-apple-ios
+        check_rust() (
+          set -euo pipefail
+          rustc -vV || return 1
+          cargo -V || return 1
+          if [[ -n "$EXPECTED" ]]; then
+            [[ "$(basename "$(rustc --print sysroot)")" == "$EXPECTED" ]] || return 1
+          fi
+          rustup target add aarch64-apple-ios || return 1
+          if [[ -f .github/actions/whizzler/install.sh ]]; then
+            rustup component add rustc-dev rust-src llvm-tools || return 1
+            test -d "$(rustc --print sysroot)/lib/rustlib/src/rust/library" || return 1
+          fi
+          printf 'pub fn probe() {}\n' | rustc --crate-name sdk_probe --crate-type lib --target aarch64-apple-ios --emit metadata -o "$RUNNER_TEMP/sdk_probe.rmeta" - || return 1
+        )
+        if ! check_rust; then
+          [[ -n "$EXPECTED" && "$HIT" == true ]] || exit 1
+          echo "::warning::Falha ao validar o cache. Reinstalando o Rust da tag."
+          echo "reinstalled=true" >> "$GITHUB_OUTPUT"
+          rustup toolchain uninstall "$EXPECTED"
+          check_rust
+        fi
+        echo "toolchain=$( (rustc -vV && xcodebuild -version) | shasum -a 256 | cut -c1-16)" >> "$GITHUB_OUTPUT"
+    - name: Salvar somente a distribuição validada
+      if: steps.sdk.outputs.key != '' && steps.sdk_cache.outputs.cache-hit != 'true'
+      uses: actions/cache/save@v4
+      continue-on-error: true
+      with:
+        key: ${{ steps.sdk.outputs.key }}
+        path: |
+          ~/.rustup/toolchains/${{ steps.sdk.outputs.name }}
+          ~/.rustup/update-hashes/${{ steps.sdk.outputs.name }}
     - name: Identificar kit Whizzler da tag
       id: wz
       working-directory: source
@@ -110,7 +179,6 @@ jobs:
         fi
         test -s "$recipe/install.sh"
         test -s "$recipe/revision"
-        rustup component add rustc-dev rust-src llvm-tools
         digest=$(shasum -a 256 "$recipe/install.sh" "$recipe/revision" rust-toolchain.toml | shasum -a 256 | cut -d' ' -f1)
         echo "key=whizzler-v1-$RUNNER_OS-$RUNNER_ARCH-${{ steps.rust.outputs.toolchain }}-$digest" >> "$GITHUB_OUTPUT"
     - name: Restaurar kit Whizzler compatível
@@ -184,6 +252,7 @@ jobs:
         print("deps=" + hashlib.sha256(key).hexdigest())
         PY
     - name: Cache de dependências públicas e compilação do astral-tools
+      id: crates
       uses: actions/cache@v4
       with:
         path: |
@@ -247,6 +316,44 @@ jobs:
         except Exception as exc:
             sys.exit('Transferência R2 falhou: ' + type(exc).__name__)
         PY
+    - name: Resumir o uso dos caches
+      if: always() && steps.sdk.outcome == 'success'
+      continue-on-error: true
+      shell: bash
+      env:
+        SDK: ${{ steps.sdk.outputs.name }}
+        REINSTALLED: ${{ steps.rust.outputs.reinstalled }}
+        SDK_HIT: ${{ steps.sdk_cache.outputs.cache-hit }}
+        WZ: ${{ steps.wz.outputs.key }}
+        WZ_HIT: ${{ steps.kit.outputs.cache-hit }}
+        WZ_BUILT: ${{ steps.verify_wz.outputs.built }}
+        AUDIT: ${{ steps.auditable.outputs.cache-hit }}
+        CARGO_HIT: ${{ steps.crates.outputs.cache-hit }}
+      run: |
+        status_cache() {
+          case "$1" in
+            true) echo "chave exata" ;;
+            false) echo "sem correspondência exata" ;;
+            *) echo "sem restauração confirmada" ;;
+          esac
+        }
+        {
+          echo "### Cache do Astral"
+          echo "Rust — ${SDK:-seleção automática pelo rustup}"
+          echo
+          echo "| Componente | Restauração |"
+          echo "| --- | --- |"
+          sdk_state=$(status_cache "$SDK_HIT")
+          if [[ "$REINSTALLED" == true ]]; then sdk_state="cache rejeitado, reinstalação solicitada"; fi
+          echo "| Rust e componentes | $sdk_state |"
+          if [[ -n "$WZ" ]]; then
+            state=$(status_cache "$WZ_HIT")
+            if [[ "$WZ_BUILT" == true ]]; then state="compilado nesta execução"; fi
+            echo "| Whizzler | $state |"
+          fi
+          echo "| cargo-auditable | $(status_cache "$AUDIT") |"
+          echo "| Dependências do Cargo | $(status_cache "$CARGO_HIT") |"
+        } >> "$GITHUB_STEP_SUMMARY"
     - name: Limpar arquivos locais
       if: always()
       run: rm -f input.ipa astral.ipa astral.deb
