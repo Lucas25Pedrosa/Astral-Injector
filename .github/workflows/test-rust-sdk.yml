@@ -1,0 +1,108 @@
+name: Verificar cache Rust no macOS
+on:
+  push:
+    branches: [perf/verified-rust-toolchain]
+    paths: ['.github/workflows/test-rust-sdk.yml']
+permissions:
+  contents: read
+jobs:
+  check:
+    runs-on: macos-latest
+    timeout-minutes: 20
+    strategy:
+      max-parallel: 1
+      matrix:
+        phase: [cold, warm]
+    steps:
+    - uses: actions/setup-python@v5
+      with:
+        python-version: '3.12'
+    - uses: actions/checkout@v5
+      with:
+        repository: astral-app/astral
+        ref: v0.96.0
+        path: source
+        persist-credentials: false
+    - name: Identificar Rust fixado pela tag antes de iniciar o rustup
+      id: sdk
+      working-directory: source
+      shell: bash
+      run: |
+        set -euo pipefail
+        python - <<'PY' >> "$GITHUB_OUTPUT"
+        import hashlib, platform, re, subprocess, tomllib
+        from pathlib import Path
+        config = Path("rust-toolchain.toml")
+        if not config.is_file():
+            raise SystemExit(0)
+        data = config.read_bytes()
+        channel = tomllib.loads(data.decode())["toolchain"].get("channel", "")
+        # Canais móveis ficam a cargo do rustup, sem congelar uma versão antiga.
+        if not re.fullmatch(r"(?:(?:nightly|beta)-[0-9]{4}-[0-9]{2}-[0-9]{2}|[0-9]+\.[0-9]+\.[0-9]+)", channel):
+            raise SystemExit(0)
+        arch = {"arm64": "aarch64", "x86_64": "x86_64"}[platform.machine()]
+        name = f"{channel}-{arch}-apple-darwin"
+        xcode = subprocess.check_output(["xcodebuild", "-version"])
+        wz = Path(".github/actions/whizzler/install.sh").is_file()
+        fingerprint = hashlib.sha256(data + xcode + bytes([wz])).hexdigest()
+        print(f"name={name}")
+        print(f"key=rust-sdk-v1-{name}-{fingerprint}")
+        PY
+    - name: Restaurar apenas a distribuição Rust correspondente
+      id: sdk_cache
+      if: steps.sdk.outputs.key != ''
+      uses: actions/cache/restore@v4
+      continue-on-error: true
+      with:
+        key: ${{ steps.sdk.outputs.key }}
+        path: |
+          ~/.rustup/toolchains/${{ steps.sdk.outputs.name }}
+          ~/.rustup/update-hashes/${{ steps.sdk.outputs.name }}
+    - name: Preparar e conferir Rust e SDK do iOS
+      id: rust
+      working-directory: source
+      shell: bash
+      env:
+        EXPECTED: ${{ steps.sdk.outputs.name }}
+        HIT: ${{ steps.sdk_cache.outputs.cache-hit }}
+      run: |
+        set -euo pipefail
+        xcrun --sdk iphoneos --show-sdk-path
+        check_rust() (
+          set -euo pipefail
+          rustc -vV || return 1
+          cargo -V || return 1
+          if [[ -n "$EXPECTED" ]]; then
+            [[ "$(basename "$(rustc --print sysroot)")" == "$EXPECTED" ]] || return 1
+          fi
+          rustup target add aarch64-apple-ios || return 1
+          if [[ -f .github/actions/whizzler/install.sh ]]; then
+            rustup component add rustc-dev rust-src llvm-tools || return 1
+            test -d "$(rustc --print sysroot)/lib/rustlib/src/rust/library" || return 1
+          fi
+          printf 'pub fn probe() {}\n' | rustc --crate-name sdk_probe --crate-type lib --target aarch64-apple-ios --emit metadata -o "$RUNNER_TEMP/sdk_probe.rmeta" - || return 1
+        )
+        if ! check_rust; then
+          [[ -n "$EXPECTED" && "$HIT" == true ]] || exit 1
+          echo "::warning::Falha ao validar o cache. Reinstalando o Rust da tag."
+          rustup toolchain uninstall "$EXPECTED"
+          check_rust
+        fi
+        echo "toolchain=$( (rustc -vV && xcodebuild -version) | shasum -a 256 | cut -c1-16)" >> "$GITHUB_OUTPUT"
+    - name: Salvar somente a distribuição validada
+      if: steps.sdk.outputs.key != '' && steps.sdk_cache.outputs.cache-hit != 'true'
+      uses: actions/cache/save@v4
+      continue-on-error: true
+      with:
+        key: ${{ steps.sdk.outputs.key }}
+        path: |
+          ~/.rustup/toolchains/${{ steps.sdk.outputs.name }}
+          ~/.rustup/update-hashes/${{ steps.sdk.outputs.name }}
+    - name: Confirmar chave, arquitetura e componentes
+      working-directory: source
+      run: |
+        test -n "${{ steps.sdk.outputs.name }}"
+        rustup component list --installed | grep rustc-dev
+        if [[ "${{ matrix.phase }}" == warm ]]; then
+          test "${{ steps.sdk_cache.outputs.cache-hit }}" = true
+        fi
